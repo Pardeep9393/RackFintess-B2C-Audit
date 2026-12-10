@@ -215,7 +215,7 @@
 
   <div class="panel">
     <div class="panel-head"><h2>Combined Team Scan Log</h2><button class="dl-btn" onclick="downloadCombinedLog()">⬇ CSV</button></div>
-    <div class="desc">All 12 team tabs merged into one raw scan log</div>
+    <div class="desc">All auditors' scans (Audit Entries tab) merged into one raw scan log</div>
     <div class="table-controls">
       <input type="text" id="combinedSearchBox" placeholder="Search EAN / Shelf…" oninput="applyCombinedFilters()">
       <select id="combinedTeamFilter" onchange="applyCombinedFilters()">
@@ -319,23 +319,12 @@ const gvizUrl = (sheetName, extra) => `https://docs.google.com/spreadsheets/d/${
 const GVIZ_URL = gvizUrl(EAN_SHEET);
 const BIN_GVIZ_URL = gvizUrl(BIN_SHEET);
 
-// The 12 individual team scan-log tabs. Each has columns:
-// A=date, B=Shelf, C=EAN, D=MRP, E=Case Size, F=Box Count, G=Loose QTY,
-// H=Box QTY, I=Total QTY, J=LEN, K=EAN match, L=Location Mis Match.
-const TEAM_TABS = [
-  { name: "Vikash&Deepanshu" },
-  { name: "Sahil & Vikash_11174" },
-  { name: "Vinay&Chanderdeep_4841" },
-  { name: "Robin&Deepak_42" },
-  { name: "Nitish&Ajay_259" },
-  { name: "Akas Saroj&Shubham_308" },
-  { name: "Sunil&Rizwan_13225" },
-  { name: "aasutosh&Krishna_165" },
-  { name: "Sachin&Sajeed_8210" },
-  { name: "Ranjeet&Ashutosh_164" },
-  { name: "Santosh&pankaj_51" },
-  { name: "Atul&Surender_11193" }
-];
+// Combined Team Scan Log is built from the scanner's "Audit Entries" tab
+// (A=Date, B=Auditor, C=Shelf, D=EAN, E=MRP, F=Case Size, G=Box Count,
+// H=Loose QTY, I=Total QTY, J=Bin ID). "Team" = Auditor name.
+// "Live Inventory" (D=EAN, I=Shelf) is used only to derive EAN match / Location mismatch.
+const AUDIT_SHEET = "Audit Entries";
+const INV_SHEET = "Live Inventory";
 
 function colLetter(i){ let s=''; i++; while(i>0){ s=String.fromCharCode(65+((i-1)%26))+s; i=Math.floor((i-1)/26);} return s; }
 
@@ -579,74 +568,91 @@ async function loadData(){
   }
 }
 
-// Fetches one team tab and parses it into scan-log rows. Locates the header
-// row by scanning for a cell whose text is exactly "date" (col A), then
-// reads every following row that has a non-empty EAN (col C) as data —
-// robust to a blank spacer row or shifted header row.
-async function fetchTeamTab(tab){
-  const url = gvizUrl(tab.name);
+// Reads the "Audit Entries" tab (scanner output) into scan-log rows. Team = Auditor.
+// Header row may or may not be consumed by gviz, so any row whose Date cell reads
+// "date" / EAN cell reads "ean" is skipped instead of assuming a fixed position.
+const escHtml = (v) => String(v).replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+
+async function fetchGvizRows(url){
   const res = await fetch(url);
   if(!res.ok) throw new Error('HTTP ' + res.status);
   const text = await res.text();
-  const jsonStr = text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1);
-  const data = JSON.parse(jsonStr);
-  const tabRows = data.table.rows || [];
+  const data = JSON.parse(text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1));
+  return data.table.rows || [];
+}
+const gText = (cell) => {
+  if(!cell) return '';
+  if(cell.v !== null && cell.v !== undefined && cell.v !== '') return String(typeof cell.v === 'number' ? cell.v : (cell.f ?? cell.v));
+  if(cell.f !== null && cell.f !== undefined && cell.f !== '') return String(cell.f);
+  return '';
+};
+const gNum = (cell) => {
+  if(!cell) return 0;
+  if(cell.v !== null && cell.v !== undefined && cell.v !== '') return Number(cell.v) || 0;
+  if(cell.f !== null && cell.f !== undefined && cell.f !== '') return Number(cell.f) || 0;
+  return 0;
+};
 
-  const cellText = (cell) => {
-    if(!cell) return '';
-    if(cell.v !== null && cell.v !== undefined && cell.v !== '') return String(cell.f ?? cell.v);
-    if(cell.f !== null && cell.f !== undefined && cell.f !== '') return String(cell.f);
-    return '';
-  };
-  const cellNum = (cell) => {
-    if(!cell) return 0;
-    if(cell.v !== null && cell.v !== undefined && cell.v !== '') return Number(cell.v) || 0;
-    if(cell.f !== null && cell.f !== undefined && cell.f !== '') return Number(cell.f) || 0;
-    return 0;
-  };
-
-  let headerRowIdx = 0;
-  for(let r = 0; r < tabRows.length; r++){
-    const c = tabRows[r].c;
-    if(c && cellText(c[0]).trim().toLowerCase() === 'date'){ headerRowIdx = r; break; }
-  }
-
+async function fetchAuditEntries(){
+  const tabRows = await fetchGvizRows(gvizUrl(AUDIT_SHEET));
   const out = [];
-  for(let r = headerRowIdx + 1; r < tabRows.length; r++){
-    const c = tabRows[r].c;
-    const ean = c ? cellText(c[2]) : '';
-    if(!ean || ean === '0') continue; // skip blank / zero placeholder rows
+  for(const row of tabRows){
+    const c = row.c;
+    if(!c) continue;
+    const ean = gText(c[3]).trim();
+    if(!ean || ean === '0' || /^ean$/i.test(ean) || /^date$/i.test(gText(c[0]).trim())) continue;
+    const caseSize = gNum(c[5]), boxCount = gNum(c[6]);
     out.push({
-      team: tab.name,
-      date: c[0] ? cellText(c[0]) : '',
-      shelf: c[1] ? cellText(c[1]) : '',
+      team: gText(c[1]).trim() || 'Unknown',
+      date: gText(c[0]),
+      shelf: gText(c[2]).trim(),
       ean: ean,
-      mrp: cellNum(c[3]),
-      caseSize: cellNum(c[4]),
-      boxCount: cellNum(c[5]),
-      looseQty: cellNum(c[6]),
-      boxQty: cellNum(c[7]),
-      totalQty: cellNum(c[8]),
-      len: c[9] ? cellText(c[9]) : '',
-      eanMatch: c[10] ? cellText(c[10]) : '',
-      locationMismatch: c[11] ? cellText(c[11]) : ''
+      mrp: gNum(c[4]),
+      caseSize: caseSize,
+      boxCount: boxCount,
+      looseQty: gNum(c[7]),
+      boxQty: caseSize * boxCount,
+      totalQty: gNum(c[8]),
+      len: String(ean.length),
+      eanMatch: '',
+      locationMismatch: ''
     });
   }
   return out;
 }
 
-async function loadCombinedTeamTabs(){
-  const results = await Promise.allSettled(TEAM_TABS.map(fetchTeamTab));
-  combinedRows = [];
-  results.forEach((r, i) => {
-    if(r.status === 'fulfilled') combinedRows.push(...r.value);
-    else console.warn('[audit-dashboard] team tab fetch failed:', TEAM_TABS[i].name, r.reason);
-  });
+// Derives "EAN match" and "Location Mis Match" by comparing each scan against the
+// Live Inventory tab (EAN in col D, Shelf in col I). Best-effort: if that tab can't
+// be read, rows are still shown with these two fields blank.
+async function addInventoryChecks(rows){
+  try{
+    const inv = await fetchGvizRows(gvizUrl(INV_SHEET, '&range=D:I'));
+    const eans = new Set(), pairs = new Set();
+    inv.forEach(r => {
+      const c = r.c; if(!c) return;
+      const e = gText(c[0]).trim(), sh = gText(c[5]).trim().toUpperCase();
+      if(!e || /^ean$/i.test(e)) return;
+      eans.add(e); pairs.add(e + '|' + sh);
+    });
+    rows.forEach(r => {
+      const known = eans.has(r.ean);
+      r.eanMatch = known ? 'Match' : 'Not match';
+      r.locationMismatch = (known && !pairs.has(r.ean + '|' + r.shelf.toUpperCase())) ? 'Mismatch' : '';
+    });
+  }catch(e){
+    console.warn('[audit-dashboard] Live Inventory check skipped:', e);
+  }
+}
 
+async function loadCombinedTeamTabs(){
+  combinedRows = await fetchAuditEntries();
+  await addInventoryChecks(combinedRows);
+
+  const teams = [...new Set(combinedRows.map(r => r.team))].sort((a,b) => a.localeCompare(b));
   const teamFilterEl = document.getElementById('combinedTeamFilter');
   const prevVal = teamFilterEl.value;
   teamFilterEl.innerHTML = '<option value="All">All teams</option>' +
-    TEAM_TABS.map(t => `<option value="${t.name}">${t.name}</option>`).join('');
+    teams.map(t => `<option value="${escHtml(t)}">${escHtml(t)}</option>`).join('');
   teamFilterEl.value = [...teamFilterEl.options].some(o => o.value === prevVal) ? prevVal : 'All';
 
   applyCombinedFilters();
